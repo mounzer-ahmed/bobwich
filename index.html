@@ -225,6 +225,27 @@ button{font-family:inherit;cursor:pointer}
 #voice-picker{margin-bottom:2px}
 #voice-picker .seg-btn{font-size:14px;padding:12px 8px}
 .primary{width:100%;margin-top:14px;border:0;border-radius:14px;background:var(--ink);color:#fff;padding:13px;font-weight:800;font-size:14px}
+
+/* ---------- the first-sound hint ---------- */
+.sound-hint{
+  position:fixed;
+  left:50%;
+  bottom:118px;
+  transform:translateX(-50%);
+  z-index:40;
+  border:0;
+  background:var(--red);
+  color:#fff;
+  font:inherit;
+  font-size:13px;
+  font-weight:800;
+  padding:10px 18px;
+  border-radius:999px;
+  box-shadow:0 8px 22px rgba(0,0,0,.22);
+  animation:hint-in .25s ease-out;
+}
+.sound-hint[hidden]{display:none}
+@keyframes hint-in{from{opacity:0;transform:translate(-50%,8px)}to{opacity:1;transform:translate(-50%,0)}}
 </style>
 </head>
 <body>
@@ -249,6 +270,8 @@ button{font-family:inherit;cursor:pointer}
     <div class="note" id="note-mic" hidden></div>
     <div class="note" id="note-voice" hidden></div>
   </div>
+
+  <button class="sound-hint" id="sound-hint" type="button" hidden>دوس في أي حتة تسمعني</button>
 
   <div class="bottom">
     <button id="peek" class="peek" type="button" hidden></button>
@@ -298,6 +321,7 @@ button{font-family:inherit;cursor:pointer}
     <p class="sheet-hint" id="model-note"></p>
     <p class="sheet-hint">الطلب بيتبعت على الرقم ده. في الديمو محطوط رقمك انت عشان تشوف الرسالة كاملة. بدّله برقم المطعم وقت ما تحب.</p>
     <button id="settings-save" class="primary" type="button">حفظ</button>
+    <p class="sheet-hint" id="build-line">الإصدار 2.1 · ٢٥ ديسمبر ٢٠٢٦</p>
   </div>
 </div>
 
@@ -2148,7 +2172,170 @@ ${cartSummary(base.cart)}
     }
   }
   var player = null;
+  var context = null;
+  var currentSource = null;
+  var starts = 0;
+  var decodedSeconds = 0;
+  var startListeners = [];
+  function onVoiceStart(listener) {
+    startListeners.push(listener);
+  }
+  function markStart() {
+    starts += 1;
+    for (const listener of startListeners) {
+      try {
+        listener();
+      } catch (e) {
+      }
+    }
+  }
+  function voiceStarts() {
+    return starts;
+  }
+  function audioState() {
+    return { state: context ? context.state : "none", starts, seconds: decodedSeconds };
+  }
+  function audioContext() {
+    const Ctor = window.AudioContext || window.webkitAudioContext;
+    if (!Ctor) return null;
+    if (!context) {
+      try {
+        context = new Ctor();
+      } catch (e) {
+        return null;
+      }
+    }
+    return context;
+  }
+  function unlockAudio() {
+    const ctx = audioContext();
+    if (!ctx) return;
+    try {
+      if (ctx.state === "suspended") void ctx.resume().catch(() => void 0);
+      const blip = ctx.createBuffer(1, 1, ctx.sampleRate);
+      const source = ctx.createBufferSource();
+      source.buffer = blip;
+      source.connect(ctx.destination);
+      source.start(0);
+    } catch (e) {
+    }
+  }
+  function clipParts(clip) {
+    const comma = clip.indexOf(",");
+    if (comma < 0) return null;
+    const head = clip.slice(5, comma);
+    const mime = head.split(";")[0] || "audio/mpeg";
+    return { mime, base64: clip.slice(comma + 1) };
+  }
+  function bytesOf(base642) {
+    const binary = atob(base642);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+  async function playThroughContext(clip, token) {
+    const ctx = audioContext();
+    if (!ctx) return false;
+    if (ctx.state === "suspended") {
+      try {
+        await ctx.resume();
+      } catch (e) {
+      }
+    }
+    if (ctx.state !== "running") return false;
+    if (token !== playToken) return false;
+    const parts = clipParts(clip);
+    if (!parts) return false;
+    let bytes;
+    try {
+      bytes = bytesOf(parts.base64);
+    } catch (e) {
+      return false;
+    }
+    const decoded = await new Promise((resolve) => {
+      try {
+        ctx.decodeAudioData(
+          bytes.buffer.slice(0),
+          (buffer) => resolve(buffer),
+          () => resolve(null)
+        );
+      } catch (e) {
+        resolve(null);
+      }
+    });
+    if (!decoded) return false;
+    if (token !== playToken) return false;
+    decodedSeconds = decoded.duration;
+    return new Promise((resolve) => {
+      let finished = false;
+      const finish = (ok) => {
+        if (finished) return;
+        finished = true;
+        resolve(ok);
+      };
+      try {
+        const source = ctx.createBufferSource();
+        source.buffer = decoded;
+        source.connect(ctx.destination);
+        currentSource = source;
+        source.onended = () => finish(true);
+        source.start(0);
+        markStart();
+        window.setTimeout(() => finish(true), Math.ceil(decoded.duration * 1e3) + 1500);
+      } catch (e) {
+        finish(false);
+      }
+    });
+  }
+  function playThroughElement(clip) {
+    return new Promise((resolve) => {
+      let started = false;
+      let settled = false;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        resolve(ok);
+      };
+      try {
+        const audio = new Audio(clip);
+        audio.preload = "auto";
+        audio.setAttribute("playsinline", "");
+        player = audio;
+        try {
+          audio.style.display = "none";
+          document.body.appendChild(audio);
+        } catch (e) {
+        }
+        const detach = () => {
+          try {
+            audio.remove();
+          } catch (e) {
+          }
+        };
+        audio.addEventListener("ended", detach);
+        audio.addEventListener("error", detach);
+        audio.addEventListener("playing", () => {
+          started = true;
+          markStart();
+        });
+        audio.addEventListener("ended", () => finish(true));
+        audio.addEventListener("error", () => finish(started));
+        const playing = audio.play();
+        if (playing && typeof playing.catch === "function") playing.catch(() => finish(started));
+      } catch (e) {
+        finish(false);
+      }
+    });
+  }
   function stopNatural() {
+    if (currentSource) {
+      try {
+        currentSource.onended = null;
+        currentSource.stop();
+      } catch (e) {
+      }
+      currentSource = null;
+    }
     if (!player) return;
     try {
       player.pause();
@@ -2157,21 +2344,14 @@ ${cartSummary(base.cart)}
     }
     player = null;
   }
-  function play(clip) {
-    return new Promise((resolve) => {
-      try {
-        stopNatural();
-        const audio = new Audio(clip);
-        player = audio;
-        const done = () => resolve();
-        audio.onended = done;
-        audio.onerror = done;
-        const started = audio.play();
-        if (started && typeof started.catch === "function") started.catch(done);
-      } catch (e) {
-        resolve();
-      }
-    });
+  var playToken = 0;
+  async function play(clip) {
+    stopNatural();
+    const token = ++playToken;
+    if (!audioContext()) return playThroughElement(clip);
+    if (await playThroughContext(clip, token)) return true;
+    if (token !== playToken) return false;
+    return playThroughElement(clip);
   }
   function ttsBody(text, voice) {
     return JSON.stringify({
@@ -2265,15 +2445,11 @@ ${cartSummary(base.cart)}
     const voice = currentVoice();
     const key2 = hash(words);
     const cached = cacheGet(voice, key2);
-    if (cached) {
-      await play(cached);
-      return true;
-    }
+    if (cached) return play(cached);
     const shipped = shippedClip(voice, words);
     if (shipped) {
       cacheSet(voice, key2, shipped);
-      await play(shipped);
-      return true;
+      return play(shipped);
     }
     if (!hasTransport()) return false;
     const flight = `${voice}|${key2}`;
@@ -2288,8 +2464,7 @@ ${cartSummary(base.cart)}
     }
     const data = await withTimeout(pending, timeoutMs);
     if (!data) return false;
-    await play(WAV_PREFIX + data);
-    return true;
+    return play(WAV_PREFIX + data);
   }
   function sayOrFallback(text) {
     void sayNatural(text).then((spoke) => {
@@ -2561,11 +2736,78 @@ ${cartSummary(base.cart)}
       show = Boolean(synth) && voices.length > 0 && !voices.some((v) => String(v.lang).toLowerCase().startsWith("ar"));
     }
     note.hidden = !show;
-    if (show) note.textContent = "الجهاز ده مفيهوش صوت عربي مثبت، فصوت الشات مقفول عليه. الكلام المكتوب شغال عادي.";
+    if (show) note.textContent = "الجهاز ده مفيهوش صوت عربي، فالردود هتظهر مكتوبة من غير صوت. لو حطيت مفتاح الموديل من الإعدادات، الصوت الطبيعي هيشتغل.";
   }
   function say(text) {
     if (!soundOn) return;
     sayOrFallback(text);
+  }
+  var HINT_TAP = "دوس في أي حتة تسمعني";
+  var HINT_MUTED = "الصوت مقفول. دوس على 🔊 فوق";
+  function showSoundHint(text) {
+    const hint = document.getElementById("sound-hint");
+    if (!hint) return;
+    hint.hidden = false;
+    hint.textContent = text;
+  }
+  function hideSoundHint() {
+    const hint = document.getElementById("sound-hint");
+    if (!hint) return;
+    hint.hidden = true;
+  }
+  function phoneVoiceGreeting() {
+    return new Promise((resolve) => {
+      const synth = window.speechSynthesis;
+      if (!synth || typeof SpeechSynthesisUtterance === "undefined") {
+        resolve(false);
+        return;
+      }
+      let done = false;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        resolve(ok);
+      };
+      try {
+        synth.cancel();
+        const utterance = new SpeechSynthesisUtterance(GREETING);
+        const voices = typeof synth.getVoices === "function" ? synth.getVoices() : [];
+        const arabic = voices.find((voice) => String(voice.lang).toLowerCase().startsWith("ar"));
+        if (arabic) utterance.voice = arabic;
+        utterance.lang = arabic ? arabic.lang : "ar-EG";
+        utterance.onstart = () => finish(true);
+        utterance.onerror = () => finish(false);
+        synth.speak(utterance);
+        window.setTimeout(() => finish(Boolean(synth.speaking)), 900);
+      } catch (e) {
+        resolve(false);
+      }
+    });
+  }
+  var greetingToken = 0;
+  async function attemptGreeting() {
+    if (greeted) return;
+    if (!soundOn) {
+      showSoundHint(HINT_MUTED);
+      return;
+    }
+    const token = ++greetingToken;
+    const before = voiceStarts();
+    const spoke = await sayNatural(GREETING);
+    if (token !== greetingToken || greeted) return;
+    if (spoke || voiceStarts() !== before) {
+      greeted = true;
+      hideSoundHint();
+      return;
+    }
+    const phoneSpoke = await phoneVoiceGreeting();
+    if (token !== greetingToken || greeted) return;
+    if (phoneSpoke) {
+      greeted = true;
+      hideSoundHint();
+      return;
+    }
+    showSoundHint("الصوت مش شغال على الجهاز ده. الردود بتظهر مكتوبة.");
   }
   var MIC_IDLE = '<svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true" focusable="false"><path d="M12 14.5a3.2 3.2 0 0 0 3.2-3.2V6a3.2 3.2 0 1 0-6.4 0v5.3A3.2 3.2 0 0 0 12 14.5Z" fill="currentColor"/><path d="M6.8 11.3a5.2 5.2 0 0 0 10.4 0M12 16.5V19" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
   function renderMic() {
@@ -2729,7 +2971,7 @@ ${cartSummary(base.cart)}
     const note = $("note-voice");
     const missing = String(ok) !== "1";
     note.hidden = !missing;
-    if (missing) note.textContent = "الجهاز ده مفيهوش صوت عربي مثبت، فصوت الشات مقفول عليه. الكلام المكتوب شغال عادي.";
+    if (missing) note.textContent = "الجهاز ده مفيهوش صوت عربي، فالردود هتظهر مكتوبة من غير صوت.";
   };
   window.__onSpeech = (text) => {
     listening = false;
@@ -3283,9 +3525,14 @@ ${order.mode === "delivery" ? "توصيل" : "استلام"} · فرع ${order.b
     voiceNote();
     $("sound").addEventListener("click", () => {
       soundOn = !soundOn;
-      if (!soundOn) stopVoice();
       $("sound").textContent = soundOn ? "🔊" : "🔇";
       $("sound").classList.toggle("is-off", !soundOn);
+      if (!soundOn) {
+        stopVoice();
+        if (!greeted) showSoundHint(HINT_MUTED);
+        return;
+      }
+      void attemptGreeting();
     });
     $("mic").addEventListener("click", toggleListen);
     $("send").addEventListener("click", () => send($("field").value));
@@ -3326,13 +3573,24 @@ ${order.mode === "delivery" ? "توصيل" : "استلام"} · فرع ${order.b
       closeSettings();
       renderLog();
     });
-    const unlock = () => {
-      if (greeted) return;
+    document.addEventListener(
+      "pointerdown",
+      (event) => {
+        unlockAudio();
+        const target = event.target;
+        if (target && typeof target.closest === "function" && target.closest("#mic, #sound, #gear")) return;
+        void attemptGreeting();
+      },
+      true
+    );
+    onVoiceStart(() => {
       greeted = true;
-      if (msgs.length === 1) say(GREETING);
-    };
-    document.addEventListener("pointerdown", unlock, { once: true });
+      hideSoundHint();
+    });
+    showSoundHint(HINT_TAP);
+    void attemptGreeting();
     window.__dbg = () => ({ mode: draft.mode, branch: draft.branch, address: draft.address, ready: draftReady(), summary: summaryBox ? summaryBox.innerText.replace(/\n/g, " | ") : null });
+    window.__audio = () => audioState();
     window.__appReady = true;
     if (shell) {
       try {
